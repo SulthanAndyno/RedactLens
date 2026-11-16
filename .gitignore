@@ -1,0 +1,40 @@
+# Python & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment & Secrets
+.env
+.env.local
+
+# Model Weights & Cache (download locally, do not commit large binaries)
+models/*.pt
+models/*.onnx
+models/*.engine
+models/*.pth
+*.paddleocr/
+
+# Local Database, Uploads & Redacted Media Outputs
+data/app.db
+data/*.db-journal
+data/*.db-wal
+data/uploads/
+data/outputs/
+data/temp/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
