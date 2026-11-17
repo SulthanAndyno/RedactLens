@@ -6,7 +6,7 @@
 
 ---
 
-## 📌 Mengapa Project Ini Dibuat?
+## Mengapa Project Ini Dibuat?
 
 Foto dokumentasi, tangkapan layar, dan rekaman video pendek sering kali tidak sengaja membocorkan **Personally Identifiable Information (PII)** seperti wajah orang sekitar, plat nomor kendaraan, kartu identitas, maupun teks NIK/nomor telepon. Mengunggah media mentah ke API cloud untuk disensor justru menciptakan risiko kebocoran privasi baru.
 
