@@ -1,4 +1,4 @@
-# 🛡️ RedactLens: Privacy-First Visual Auto-Redaction Engine
+# RedactLens: Privacy-First Visual Auto-Redaction Engine
 
 > **100% Local Computer Vision & OCR PII Redaction** untuk foto dan video pendek — mendeteksi serta menyensor wajah, plat nomor, dan teks sensitif (NIK, nomor HP, email) sebelum media dipublikasikan atau disimpan.
 
@@ -14,7 +14,7 @@ Foto dokumentasi, tangkapan layar, dan rekaman video pendek sering kali tidak se
 
 ---
 
-## ✨ Fitur Utama (Target MVP — 3 Minggu)
+## Fitur Utama (Target MVP — 3 Minggu)
 
 - **Multi-Modal PII Detection:** Menggabungkan detektor objek visual (`face`, `license_plate`) dan `OCR + PII Analyzer` (`nik`, `phone`, `email`, pola kartu).
 - **Video Temporal Tracking & Anti-Flicker:** Menjaga kotak sensor tetap stabil pada video menggunakan IoU/ByteTrack + persistence buffer + smoothing, serta mempertahankan track audio asli lewat `ffmpeg`.
@@ -25,7 +25,7 @@ Foto dokumentasi, tangkapan layar, dan rekaman video pendek sering kali tidak se
 
 ---
 
-## 💻 Profil Hardware & Lingkungan Target
+## Profil Hardware & Lingkungan Target
 
 Blueprint ini dioptimalkan khusus untuk mesin pengembangan berikut:
 - **GPU:** NVIDIA GeForce RTX 3050 Laptop GPU (`4096 MiB` VRAM)
@@ -35,7 +35,7 @@ Blueprint ini dioptimalkan khusus untuk mesin pengembangan berikut:
 
 ---
 
-## 📚 Indeks Dokumentasi
+## Indeks Dokumentasi
 
 Seluruh dokumen perencanaan dan arsitektur berada di direktori [`docs/`](docs/):
 
@@ -49,7 +49,7 @@ Seluruh dokumen perencanaan dan arsitektur berada di direktori [`docs/`](docs/):
 
 ---
 
-## 🚀 Langkah Awal Setup (Saat Mulai Hari 1)
+## Langkah Awal Setup (Saat Mulai Hari 1)
 
 ```bash
 # 1. Buat environment Python 3.12 dengan uv
