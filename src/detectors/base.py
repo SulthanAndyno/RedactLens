@@ -18,6 +18,21 @@ def validate_frame(frame: np.ndarray) -> tuple[int, int]:
     return width, height
 
 
+def ensure_bgr(frame: np.ndarray) -> np.ndarray:
+    """Convert grayscale or 4-channel BGRA frames to 3-channel BGR."""
+    validate_frame(frame)
+    if frame.ndim == 2:
+        return cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+    channels = frame.shape[2]
+    if channels == 3:
+        return frame
+    if channels == 4:
+        return cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+    if channels == 1:
+        return cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+    raise ValueError(f"Unsupported channel count: {channels}")
+
+
 def resize_for_inference(
     frame: np.ndarray,
     max_side: int = 1280,
