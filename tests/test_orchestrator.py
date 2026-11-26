@@ -1,0 +1,142 @@
+"""Integration and unit tests for RedactionOrchestrator image pipeline."""
+
+import json
+
+import cv2
+import numpy as np
+import pytest
+from PIL import Image
+
+from src.detectors.face_detector import FaceDetector
+from src.detectors.plate_detector import PlateDetector
+from src.pipeline.media_sanitizer import image_has_metadata
+from src.pipeline.orchestrator import RedactionOrchestrator, build_category_summaries
+from src.schemas import DetectionBox, RedactionConfig
+
+
+class _StubYuNetOneFace:
+    def setInputSize(self, _size: tuple[int, int]) -> None:
+        return None
+
+    def setScoreThreshold(self, _threshold: float) -> None:
+        return None
+
+    def detect(self, _image: np.ndarray) -> tuple[int, np.ndarray]:
+        row = np.array([[520.0, 20.0, 80.0, 80.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.92]])
+        return 1, row
+
+
+def test_build_category_summaries_aggregates_counts_and_overrides() -> None:
+    boxes = [
+        DetectionBox(
+            id="f1",
+            category="face",
+            source="vision",
+            bbox=(0.0, 0.0, 10.0, 10.0),
+            confidence=0.90,
+            is_redacted=True,
+        ),
+        DetectionBox(
+            id="f2",
+            category="face",
+            source="vision",
+            bbox=(20.0, 20.0, 40.0, 40.0),
+            confidence=0.80,
+            is_redacted=False,
+        ),
+    ]
+
+    summary = build_category_summaries(boxes)
+    assert summary["face"].total_detected == 2
+    assert summary["face"].total_redacted == 1
+    assert summary["face"].total_overridden == 1
+    assert summary["face"].avg_confidence == pytest.approx(0.85)
+
+
+def test_orchestrator_redact_image_end_to_end_and_rerender_override(tmp_path) -> None:
+    src_path = tmp_path / "doc_with_exif.jpg"
+    out_path = tmp_path / "doc_safe.jpg"
+    rerender_path = tmp_path / "doc_override.jpg"
+    audit_path = tmp_path / "audit.json"
+
+    # Synthetic document with printed Indonesian PII + top-right face region.
+    canvas = np.full((300, 720, 3), 255, dtype=np.uint8)
+    cv2.putText(
+        canvas,
+        "NIK: 3273011205990001",
+        (20, 70),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.9,
+        (0, 0, 0),
+        2,
+    )
+    cv2.putText(
+        canvas,
+        "HP: 081234567890",
+        (20, 140),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.9,
+        (0, 0, 0),
+        2,
+    )
+    cv2.rectangle(canvas, (520, 20), (600, 100), (40, 80, 160), -1)
+
+    rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
+    exif = Image.Exif()
+    exif[0x010F] = "DemoPhone"
+    Image.fromarray(rgb).save(src_path, exif=exif.tobytes(), quality=95)
+    assert image_has_metadata(src_path) is True
+
+    orchestrator = RedactionOrchestrator(
+        face_detector=FaceDetector(backend="yunet", yunet_model=_StubYuNetOneFace()),
+        plate_detector=PlateDetector(device="cpu", allow_missing=True),
+    )
+    cfg = RedactionConfig(
+        blur_type="solid_box",
+        padding_ratio=0.10,
+        targets=["face", "nik", "phone"],
+    )
+
+    job, audit = orchestrator.redact_image(
+        src_path,
+        out_path,
+        cfg,
+        audit_output_path=audit_path,
+        job_id="job_test_01",
+    )
+
+    assert job.status == "done"
+    assert job.job_id == "job_test_01"
+    assert out_path.exists()
+    assert image_has_metadata(out_path) is False
+    assert {"face", "nik", "phone"}.issubset(set(audit.summary_by_category))
+
+    audit_raw = audit_path.read_text(encoding="utf-8")
+    parsed = json.loads(audit_raw)
+    assert parsed["media"]["exif_stripped"] is True
+    assert "3273011205990001" not in audit_raw
+    assert "081234567890" not in audit_raw
+
+    # Test fast override re-render by un-redacting the face box.
+    overridden_boxes = [
+        box.model_copy(update={"is_redacted": False}) if box.category == "face" else box
+        for box in job.detections
+    ]
+    orchestrator.rerender_image(src_path, rerender_path, overridden_boxes, cfg)
+    assert rerender_path.exists()
+
+    # Face ROI should remain colored (not solid black) when overridden.
+    rerendered_bgr = cv2.imread(str(rerender_path))
+    assert rerendered_bgr is not None
+    assert np.mean(rerendered_bgr[35:85, 535:585]) > 30.0
+
+
+def test_orchestrator_rejects_missing_or_unsupported_input(tmp_path) -> None:
+    orchestrator = RedactionOrchestrator(allow_missing_weights=True)
+    with pytest.raises(FileNotFoundError):
+        orchestrator.redact_image(tmp_path / "missing.jpg", tmp_path / "out.jpg")
+
+    bad_file = tmp_path / "notes.txt"
+    bad_file.write_text("hello", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported image extension"):
+        orchestrator.redact_image(bad_file, tmp_path / "out.jpg")
