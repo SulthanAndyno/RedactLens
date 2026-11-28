@@ -144,7 +144,7 @@ def _handle_redact(
         settings=settings,
         allow_missing_weights=not args.strict_weights,
     )
-    job, audit = runner.redact_image(
+    job, audit = runner.redact_media(
         input_path,
         output_path,
         config,
@@ -154,6 +154,7 @@ def _handle_redact(
     summary = {
         "job_id": job.job_id,
         "status": job.status,
+        "media_type": job.media_type,
         "output_path": job.output_path,
         "audit_path": str(audit_path),
         "total_detections": len(job.detections),

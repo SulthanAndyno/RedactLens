@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+import cv2
 import numpy as np
 
 from src.config import AppSettings, default_redaction_config, get_settings
@@ -15,8 +16,13 @@ from src.detectors.face_detector import FaceDetector
 from src.detectors.ocr_engine import OCREngine, OCRPiiDetector
 from src.detectors.plate_detector import PlateDetector
 from src.pipeline.box_fusion import fuse_detections
-from src.pipeline.media_sanitizer import load_image_bgr, save_sanitized_image
+from src.pipeline.media_sanitizer import (
+    finalize_video_with_ffmpeg,
+    load_image_bgr,
+    save_sanitized_image,
+)
 from src.pipeline.renderer import render_redactions
+from src.pipeline.tracker import TemporalTracker
 from src.schemas import (
     AuditLogReport,
     CategorySummary,
@@ -30,6 +36,7 @@ from src.schemas import (
 logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp"})
+VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mov", ".avi", ".mkv", ".webm"})
 OCR_TARGETS: frozenset[PIITarget] = frozenset({"nik", "phone", "email", "bank_card"})
 
 
@@ -121,15 +128,20 @@ class RedactionOrchestrator:
             default_confidence=self.settings.default_confidence_threshold,
         )
 
-    def _validate_image_input(self, input_path: Path) -> None:
+    def _validate_media_input(
+        self,
+        input_path: Path,
+        allowed_extensions: frozenset[str],
+        media_label: str,
+    ) -> None:
         if not input_path.exists() or not input_path.is_file():
             raise FileNotFoundError(f"Input file not found: '{input_path}'")
 
         suffix = input_path.suffix.lower()
-        if suffix not in IMAGE_EXTENSIONS:
-            supported = ", ".join(sorted(IMAGE_EXTENSIONS))
+        if suffix not in allowed_extensions:
+            supported = ", ".join(sorted(allowed_extensions))
             raise ValueError(
-                f"Unsupported image extension '{suffix}'. Supported: {supported}"
+                f"Unsupported {media_label} extension '{suffix}'. Supported: {supported}"
             )
 
         max_bytes = self.settings.max_upload_mb * 1024 * 1024
@@ -140,12 +152,24 @@ class RedactionOrchestrator:
                 f"MAX_UPLOAD_MB={self.settings.max_upload_mb}"
             )
 
+    @staticmethod
+    def _write_audit_json(
+        audit_report: AuditLogReport,
+        audit_output_path: str | Path | None,
+    ) -> None:
+        if audit_output_path is None:
+            return
+        audit_path = Path(audit_output_path)
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        audit_path.write_text(audit_report.model_dump_json(indent=2), encoding="utf-8")
+
     def detect_frame(
         self,
         frame: np.ndarray,
         config: RedactionConfig,
         *,
         frame_idx: int = 0,
+        include_ocr: bool = True,
     ) -> list[DetectionBox]:
         """Run all enabled detectors for a single frame and apply NMS + safe padding."""
         height, width = frame.shape[:2]
@@ -170,16 +194,17 @@ class RedactionOrchestrator:
                 )
             )
 
-        ocr_targets = [target for target in config.targets if target in OCR_TARGETS]
-        if ocr_targets:
-            raw_detections.extend(
-                self.ocr_detector.detect(
-                    frame,
-                    frame_idx=frame_idx,
-                    confidence_threshold=config.confidence_threshold,
-                    targets=ocr_targets,
+        if include_ocr:
+            ocr_targets = [target for target in config.targets if target in OCR_TARGETS]
+            if ocr_targets:
+                raw_detections.extend(
+                    self.ocr_detector.detect(
+                        frame,
+                        frame_idx=frame_idx,
+                        confidence_threshold=config.confidence_threshold,
+                        targets=ocr_targets,
+                    )
                 )
-            )
 
         return fuse_detections(
             raw_detections,
@@ -203,7 +228,7 @@ class RedactionOrchestrator:
         cfg = config or default_redaction_config(self.settings)
         resolved_job_id = job_id or f"job_{uuid4().hex[:10]}"
 
-        self._validate_image_input(src_path)
+        self._validate_media_input(src_path, IMAGE_EXTENSIONS, "image")
 
         start_time = time.perf_counter()
         frame, _had_metadata = load_image_bgr(src_path)
@@ -227,11 +252,7 @@ class RedactionOrchestrator:
             detections=detections,
             processing_time_ms=elapsed_ms,
         )
-
-        if audit_output_path is not None:
-            audit_path = Path(audit_output_path)
-            audit_path.parent.mkdir(parents=True, exist_ok=True)
-            audit_path.write_text(audit_report.model_dump_json(indent=2), encoding="utf-8")
+        self._write_audit_json(audit_report, audit_output_path)
 
         response = JobResponse(
             job_id=resolved_job_id,
@@ -243,6 +264,154 @@ class RedactionOrchestrator:
         )
         return response, audit_report
 
+    def redact_video(
+        self,
+        input_path: str | Path,
+        output_path: str | Path,
+        config: RedactionConfig | None = None,
+        *,
+        audit_output_path: str | Path | None = None,
+        job_id: str | None = None,
+    ) -> tuple[JobResponse, AuditLogReport]:
+        """Stream-process a video frame-by-frame with tracking, FFmpeg muxing, and audit log."""
+        src_path = Path(input_path)
+        dst_path = Path(output_path)
+        cfg = config or default_redaction_config(self.settings)
+        resolved_job_id = job_id or f"job_{uuid4().hex[:10]}"
+
+        self._validate_media_input(src_path, VIDEO_EXTENSIONS, "video")
+
+        cap = cv2.VideoCapture(str(src_path))
+        if not cap.isOpened():
+            raise ValueError(f"Failed to open video file: '{src_path}'")
+
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if fps <= 0.0:
+            fps = 24.0
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        est_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if est_frames > 0 and (est_frames / fps) > self.settings.max_video_seconds:
+            cap.release()
+            raise ValueError(
+                f"Video duration exceeds MAX_VIDEO_SECONDS={self.settings.max_video_seconds}"
+            )
+
+        self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
+        temp_raw_path = self.settings.temp_dir / f"{resolved_job_id}_raw.mp4"
+        writer = cv2.VideoWriter(
+            str(temp_raw_path),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps,
+            (width, height),
+        )
+        if not writer.isOpened():
+            cap.release()
+            raise RuntimeError(f"Failed to initialize VideoWriter at '{temp_raw_path}'")
+
+        tracker = TemporalTracker(max_age=cfg.tracker_max_age)
+        all_detections: list[DetectionBox] = []
+        frame_idx = 0
+        start_time = time.perf_counter()
+
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+
+                if frame_idx % cfg.video_detect_interval == 0:
+                    include_ocr = frame_idx % cfg.ocr_keyframe_interval == 0
+                    raw_dets = self.detect_frame(
+                        frame,
+                        cfg,
+                        frame_idx=frame_idx,
+                        include_ocr=include_ocr,
+                    )
+                    frame_boxes = tracker.update(raw_dets, frame_idx=frame_idx)
+                else:
+                    frame_boxes = tracker.predict(frame_idx=frame_idx)
+
+                all_detections.extend(frame_boxes)
+                redacted_frame = render_redactions(frame, frame_boxes, cfg, in_place=True)
+                writer.write(redacted_frame)
+                frame_idx += 1
+        finally:
+            cap.release()
+            writer.release()
+
+        try:
+            if frame_idx == 0:
+                raise ValueError(f"Video contains zero readable frames: '{src_path}'")
+
+            saved_path, audio_preserved = finalize_video_with_ffmpeg(
+                temp_raw_path,
+                src_path,
+                dst_path,
+                preserve_audio=cfg.preserve_audio,
+                strip_metadata=cfg.strip_exif,
+                codec=self.settings.output_video_codec,
+            )
+        finally:
+            temp_raw_path.unlink(missing_ok=True)
+
+        elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+        audit_report = build_audit_report(
+            job_id=resolved_job_id,
+            filename=src_path.name,
+            width=width,
+            height=height,
+            config=cfg,
+            detections=all_detections,
+            processing_time_ms=elapsed_ms,
+            media_type="video",
+            total_frames=frame_idx,
+            fps=round(fps, 3),
+            audio_preserved=audio_preserved,
+        )
+        self._write_audit_json(audit_report, audit_output_path)
+
+        response = JobResponse(
+            job_id=resolved_job_id,
+            status="done",
+            media_type="video",
+            output_path=str(saved_path),
+            detections=all_detections,
+            summary_by_category=audit_report.summary_by_category,
+        )
+        return response, audit_report
+
+    def redact_media(
+        self,
+        input_path: str | Path,
+        output_path: str | Path,
+        config: RedactionConfig | None = None,
+        *,
+        audit_output_path: str | Path | None = None,
+        job_id: str | None = None,
+    ) -> tuple[JobResponse, AuditLogReport]:
+        """Auto-dispatch image or video redaction based on file extension."""
+        src_path = Path(input_path)
+        suffix = src_path.suffix.lower()
+        if suffix in IMAGE_EXTENSIONS:
+            return self.redact_image(
+                src_path,
+                output_path,
+                config,
+                audit_output_path=audit_output_path,
+                job_id=job_id,
+            )
+        if suffix in VIDEO_EXTENSIONS:
+            return self.redact_video(
+                src_path,
+                output_path,
+                config,
+                audit_output_path=audit_output_path,
+                job_id=job_id,
+            )
+        supported = ", ".join(sorted(IMAGE_EXTENSIONS | VIDEO_EXTENSIONS))
+        raise ValueError(f"Unsupported media extension '{suffix}'. Supported: {supported}")
+
     def rerender_image(
         self,
         input_path: str | Path,
@@ -252,7 +421,7 @@ class RedactionOrchestrator:
     ) -> Path:
         """Re-render image redactions from saved boxes without re-running detectors."""
         src_path = Path(input_path)
-        self._validate_image_input(src_path)
+        self._validate_media_input(src_path, IMAGE_EXTENSIONS, "image")
         frame, _ = load_image_bgr(src_path)
         redacted_frame = render_redactions(frame, detections, config)
         return save_sanitized_image(
@@ -260,3 +429,65 @@ class RedactionOrchestrator:
             Path(output_path),
             strip_exif=config.strip_exif,
         )
+
+    def rerender_video(
+        self,
+        input_path: str | Path,
+        output_path: str | Path,
+        detections: Sequence[DetectionBox],
+        config: RedactionConfig,
+    ) -> tuple[Path, bool]:
+        """Re-render video redactions from saved per-frame boxes without re-running detectors."""
+        src_path = Path(input_path)
+        dst_path = Path(output_path)
+        self._validate_media_input(src_path, VIDEO_EXTENSIONS, "video")
+
+        boxes_by_frame: dict[int, list[DetectionBox]] = defaultdict(list)
+        for box in detections:
+            boxes_by_frame[box.frame_idx].append(box)
+
+        cap = cv2.VideoCapture(str(src_path))
+        if not cap.isOpened():
+            raise ValueError(f"Failed to open video file: '{src_path}'")
+
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or 24.0
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+        self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
+        temp_raw_path = self.settings.temp_dir / f"rerender_{uuid4().hex[:8]}.mp4"
+        writer = cv2.VideoWriter(
+            str(temp_raw_path),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps,
+            (width, height),
+        )
+        if not writer.isOpened():
+            cap.release()
+            raise RuntimeError(f"Failed to initialize VideoWriter at '{temp_raw_path}'")
+
+        frame_idx = 0
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                frame_boxes = boxes_by_frame.get(frame_idx, [])
+                redacted = render_redactions(frame, frame_boxes, config, in_place=True)
+                writer.write(redacted)
+                frame_idx += 1
+        finally:
+            cap.release()
+            writer.release()
+
+        try:
+            return finalize_video_with_ffmpeg(
+                temp_raw_path,
+                src_path,
+                dst_path,
+                preserve_audio=config.preserve_audio,
+                strip_metadata=config.strip_exif,
+                codec=self.settings.output_video_codec,
+            )
+        finally:
+            temp_raw_path.unlink(missing_ok=True)

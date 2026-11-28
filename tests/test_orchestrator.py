@@ -140,3 +140,52 @@ def test_orchestrator_rejects_missing_or_unsupported_input(tmp_path) -> None:
     bad_file.write_text("hello", encoding="utf-8")
     with pytest.raises(ValueError, match="Unsupported image extension"):
         orchestrator.redact_image(bad_file, tmp_path / "out.jpg")
+
+
+def test_orchestrator_redact_video_end_to_end_with_tracking(tmp_path) -> None:
+    src_video = tmp_path / "clip.mp4"
+    out_video = tmp_path / "clip_safe.mp4"
+    rerendered_video = tmp_path / "clip_rerendered.mp4"
+    audit_path = tmp_path / "clip_audit.json"
+
+    writer = cv2.VideoWriter(
+        str(src_video),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        10.0,
+        (640, 360),
+    )
+    for _ in range(4):
+        frame = np.full((360, 640, 3), 255, dtype=np.uint8)
+        cv2.rectangle(frame, (520, 20), (600, 100), (40, 80, 160), -1)
+        writer.write(frame)
+    writer.release()
+
+    orchestrator = RedactionOrchestrator(
+        face_detector=FaceDetector(backend="yunet", yunet_model=_StubYuNetOneFace()),
+        plate_detector=PlateDetector(device="cpu", allow_missing=True),
+    )
+    cfg = RedactionConfig(
+        blur_type="solid_box",
+        video_detect_interval=2,
+        tracker_max_age=3,
+        targets=["face"],
+    )
+
+    job, audit = orchestrator.redact_media(
+        src_video,
+        out_video,
+        cfg,
+        audit_output_path=audit_path,
+    )
+
+    assert job.status == "done"
+    assert job.media_type == "video"
+    assert out_video.exists()
+    assert audit.media.total_frames == 4
+    assert audit.summary_by_category["face"].total_detected == 4
+    assert all(det.track_id == 1 for det in job.detections)
+
+    # Fast re-render with all boxes un-redacted.
+    unredacted = [det.model_copy(update={"is_redacted": False}) for det in job.detections]
+    rerender_path, _ = orchestrator.rerender_video(src_video, rerendered_video, unredacted, cfg)
+    assert rerender_path.exists()
