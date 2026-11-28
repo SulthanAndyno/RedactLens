@@ -1,0 +1,92 @@
+"""Unit tests for pure UI helper functions in src.ui.app."""
+
+import json
+
+from src.schemas import DetectionBox, RedactionConfig
+from src.storage.repository import StoredJob
+from src.ui.app import (
+    build_audit_json_from_stored,
+    build_override_request,
+    format_detection_label,
+    save_uploaded_bytes,
+)
+
+
+def test_save_uploaded_bytes_sanitizes_path_traversal(tmp_path) -> None:
+    saved = save_uploaded_bytes("../../secret/photo.jpg", b"abc123", tmp_path)
+    assert saved.parent == tmp_path
+    assert saved.name.endswith("_photo.jpg")
+    assert saved.read_bytes() == b"abc123"
+
+
+def test_format_detection_label_includes_category_confidence_and_track() -> None:
+    det = DetectionBox(
+        id="face_1",
+        frame_idx=3,
+        track_id=2,
+        category="face",
+        source="vision",
+        bbox=(10.4, 20.6, 50.2, 60.8),
+        confidence=0.92,
+    )
+    label = format_detection_label(det)
+    assert "Frame 3" in label
+    assert "face" in label
+    assert "92%" in label
+    assert "track #2" in label
+
+
+def test_build_override_request_tracks_only_changed_toggles_and_manual_box() -> None:
+    dets = [
+        DetectionBox(
+            id="d1",
+            category="face",
+            source="vision",
+            bbox=(0.0, 0.0, 20.0, 20.0),
+            confidence=0.9,
+            is_redacted=True,
+        ),
+        DetectionBox(
+            id="d2",
+            category="nik",
+            source="ocr",
+            bbox=(30.0, 10.0, 90.0, 30.0),
+            confidence=0.85,
+            is_redacted=True,
+        ),
+    ]
+    req = build_override_request(
+        dets,
+        {"d1": False, "d2": True},
+        manual_bbox=(5.0, 5.0, 15.0, 15.0),
+        manual_frame_idx=0,
+    )
+    assert len(req.toggles) == 1
+    assert req.toggles[0].detection_id == "d1"
+    assert req.toggles[0].is_redacted is False
+    assert len(req.manual_boxes) == 1
+    assert req.manual_boxes[0].category == "custom"
+
+
+def test_build_audit_json_from_stored_produces_valid_zero_pii_json() -> None:
+    stored = StoredJob(
+        job_id="job_ui_1",
+        preset_id=None,
+        original_filename="demo.jpg",
+        media_type="image",
+        width=640,
+        height=480,
+        total_frames=1,
+        fps=None,
+        status="done",
+        config=RedactionConfig(),
+        input_path="data/temp/demo.jpg",
+        output_path="data/outputs/demo_safe.jpg",
+        processing_time_ms=150.0,
+        created_at="2026-11-28T10:00:00+07:00",
+        detections=[],
+        summary_by_category={},
+    )
+    payload = json.loads(build_audit_json_from_stored(stored))
+    assert payload["job_id"] == "job_ui_1"
+    assert payload["media"]["resolution"] == "640x480"
