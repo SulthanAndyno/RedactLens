@@ -28,10 +28,12 @@ from src.schemas import (
     CategorySummary,
     DetectionBox,
     JobResponse,
+    ManualOverrideRequest,
     MediaAuditMetadata,
     PIITarget,
     RedactionConfig,
 )
+from src.storage.repository import RedactionRepository
 
 logger = logging.getLogger(__name__)
 
@@ -106,9 +108,11 @@ class RedactionOrchestrator:
         face_detector: FaceDetector | None = None,
         plate_detector: PlateDetector | None = None,
         ocr_detector: OCRPiiDetector | None = None,
+        repository: RedactionRepository | None = None,
         allow_missing_weights: bool = True,
     ) -> None:
         self.settings = settings or get_settings()
+        self.repository = repository
         self.face_detector = face_detector or FaceDetector(
             device=self.settings.vision_device,
             half_precision=self.settings.vision_half_precision,
@@ -262,6 +266,8 @@ class RedactionOrchestrator:
             detections=detections,
             summary_by_category=audit_report.summary_by_category,
         )
+        if self.repository is not None:
+            self.repository.save_completed_job(response, audit_report, input_path=src_path)
         return response, audit_report
 
     def redact_video(
@@ -379,6 +385,8 @@ class RedactionOrchestrator:
             detections=all_detections,
             summary_by_category=audit_report.summary_by_category,
         )
+        if self.repository is not None:
+            self.repository.save_completed_job(response, audit_report, input_path=src_path)
         return response, audit_report
 
     def redact_media(
@@ -491,3 +499,77 @@ class RedactionOrchestrator:
             )
         finally:
             temp_raw_path.unlink(missing_ok=True)
+
+    def apply_overrides_and_rerender(
+        self,
+        job_id: str,
+        overrides: ManualOverrideRequest,
+        *,
+        output_path: str | Path | None = None,
+        audit_output_path: str | Path | None = None,
+    ) -> tuple[JobResponse, AuditLogReport]:
+        """Apply manual overrides in SQLite and fast-rerender without re-running detectors."""
+        if self.repository is None:
+            raise RuntimeError("RedactionRepository must be configured to apply saved overrides")
+
+        stored = self.repository.get_job(job_id)
+        if stored is None:
+            raise KeyError(f"Job '{job_id}' not found")
+
+        target_output = (
+            Path(output_path)
+            if output_path is not None
+            else Path(
+                stored.output_path
+                or (self.settings.output_dir / f"{job_id}_override{Path(stored.input_path).suffix}")
+            )
+        )
+
+        start_time = time.perf_counter()
+        updated = self.repository.apply_overrides(
+            job_id,
+            overrides,
+            new_output_path=target_output,
+        )
+
+        audio_preserved = False
+        if updated.media_type == "image":
+            saved_path = self.rerender_image(
+                updated.input_path,
+                target_output,
+                updated.detections,
+                updated.config,
+            )
+        else:
+            saved_path, audio_preserved = self.rerender_video(
+                updated.input_path,
+                target_output,
+                updated.detections,
+                updated.config,
+            )
+        elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+
+        audit_report = build_audit_report(
+            job_id=updated.job_id,
+            filename=updated.original_filename,
+            width=updated.width,
+            height=updated.height,
+            config=updated.config,
+            detections=updated.detections,
+            processing_time_ms=elapsed_ms,
+            media_type=updated.media_type,
+            total_frames=updated.total_frames,
+            fps=updated.fps,
+            audio_preserved=audio_preserved,
+        )
+        self._write_audit_json(audit_report, audit_output_path)
+
+        response = JobResponse(
+            job_id=updated.job_id,
+            status="done",
+            media_type=updated.media_type,
+            output_path=str(saved_path),
+            detections=updated.detections,
+            summary_by_category=updated.summary_by_category,
+        )
+        return response, audit_report

@@ -11,7 +11,14 @@ from src.detectors.face_detector import FaceDetector
 from src.detectors.plate_detector import PlateDetector
 from src.pipeline.media_sanitizer import image_has_metadata
 from src.pipeline.orchestrator import RedactionOrchestrator, build_category_summaries
-from src.schemas import DetectionBox, RedactionConfig
+from src.schemas import (
+    DetectionBox,
+    ManualBoxInput,
+    ManualOverrideRequest,
+    RedactionConfig,
+    ToggleOverride,
+)
+from src.storage.repository import RedactionRepository
 
 
 class _StubYuNetOneFace:
@@ -189,3 +196,41 @@ def test_orchestrator_redact_video_end_to_end_with_tracking(tmp_path) -> None:
     unredacted = [det.model_copy(update={"is_redacted": False}) for det in job.detections]
     rerender_path, _ = orchestrator.rerender_video(src_video, rerendered_video, unredacted, cfg)
     assert rerender_path.exists()
+
+
+def test_orchestrator_persists_to_sqlite_and_applies_overrides(tmp_path) -> None:
+    src_path = tmp_path / "persisted.jpg"
+    out_path = tmp_path / "persisted_safe.jpg"
+    override_path = tmp_path / "persisted_override.jpg"
+    audit_path = tmp_path / "persisted_audit.json"
+    repo = RedactionRepository(tmp_path / "app.db")
+
+    canvas = np.full((240, 640, 3), 255, dtype=np.uint8)
+    cv2.rectangle(canvas, (520, 20), (600, 100), (40, 80, 160), -1)
+    cv2.imwrite(str(src_path), canvas)
+
+    orchestrator = RedactionOrchestrator(
+        face_detector=FaceDetector(backend="yunet", yunet_model=_StubYuNetOneFace()),
+        plate_detector=PlateDetector(device="cpu", allow_missing=True),
+        repository=repo,
+    )
+    cfg = RedactionConfig(blur_type="solid_box", targets=["face"])
+    job, _ = orchestrator.redact_media(src_path, out_path, cfg, job_id="job_db_01")
+
+    assert len(job.detections) == 1
+    face_id = job.detections[0].id
+
+    updated_job, updated_audit = orchestrator.apply_overrides_and_rerender(
+        "job_db_01",
+        ManualOverrideRequest(
+            toggles=[ToggleOverride(detection_id=face_id, is_redacted=False)],
+            manual_boxes=[ManualBoxInput(frame_idx=0, category="custom", bbox=(10, 10, 50, 50))],
+        ),
+        output_path=override_path,
+        audit_output_path=audit_path,
+    )
+
+    assert override_path.exists()
+    assert audit_path.exists()
+    assert updated_job.summary_by_category["face"].total_overridden == 1
+    assert updated_audit.summary_by_category["custom"].total_redacted == 1
