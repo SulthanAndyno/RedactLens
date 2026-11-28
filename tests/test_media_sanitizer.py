@@ -1,12 +1,19 @@
-"""Unit tests for EXIF orientation baking and image metadata stripping."""
+"""Unit tests for EXIF orientation baking, image metadata stripping, and FFmpeg video tools."""
 
+import shutil
+import subprocess
+
+import cv2
 import numpy as np
+import pytest
 from PIL import Image, PngImagePlugin
 
 from src.pipeline.media_sanitizer import (
+    finalize_video_with_ffmpeg,
     image_has_metadata,
     load_image_bgr,
     save_sanitized_image,
+    video_has_audio_stream,
 )
 
 
@@ -66,3 +73,63 @@ def test_save_sanitized_image_supports_grayscale(tmp_path) -> None:
     loaded, had_metadata = load_image_bgr(out_png)
     assert had_metadata is False
     assert loaded.shape == (16, 20)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg binary not installed")
+def test_video_audio_probe_and_ffmpeg_finalize_with_and_without_audio(tmp_path) -> None:
+    raw_video = tmp_path / "raw.mp4"
+    src_silent = tmp_path / "src_silent.mp4"
+    src_with_audio = tmp_path / "src_audio.mp4"
+    out_silent = tmp_path / "out_silent.mp4"
+    out_audio = tmp_path / "out_audio.mp4"
+
+    writer = cv2.VideoWriter(
+        str(raw_video),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        10.0,
+        (64, 64),
+    )
+    for _ in range(5):
+        writer.write(np.zeros((64, 64, 3), dtype=np.uint8))
+    writer.release()
+
+    # Copy silent raw video as silent source.
+    shutil.copy(raw_video, src_silent)
+    assert video_has_audio_stream(src_silent) is False
+
+    # Create a short video containing a synthetic sine audio track.
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(raw_video),
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=0.5",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(src_with_audio),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    assert video_has_audio_stream(src_with_audio) is True
+
+    res_silent, audio_flag_silent = finalize_video_with_ffmpeg(
+        raw_video, src_silent, out_silent, preserve_audio=True
+    )
+    assert res_silent.exists()
+    assert audio_flag_silent is False
+    assert video_has_audio_stream(out_silent) is False
+
+    res_audio, audio_flag_audio = finalize_video_with_ffmpeg(
+        raw_video, src_with_audio, out_audio, preserve_audio=True
+    )
+    assert res_audio.exists()
+    assert audio_flag_audio is True
+    assert video_has_audio_stream(out_audio) is True
