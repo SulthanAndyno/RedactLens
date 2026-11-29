@@ -49,12 +49,13 @@ Seluruh dokumen perencanaan dan arsitektur berada di direktori [`docs/`](docs/):
 
 ---
 
-## Langkah Awal Setup (Saat Mulai Hari 1)
+## Quickstart & Menjalankan Aplikasi
 
 ```bash
-# 1. Buat environment Python 3.12 dengan uv
+# 1. Buat environment Python 3.12 dengan uv & install dependencies
 uv venv --python 3.12
-source .venv/bin/activate
+source .venv/bin/activate   # atau activate.fish di Fish shell
+uv sync
 
 # 2. Salin konfigurasi contoh
 cp .env.example .env
@@ -63,3 +64,52 @@ cp .env.example .env
 nvidia-smi
 ffmpeg -version
 ```
+
+### 1) Interactive Web UI (Streamlit)
+```bash
+.venv/bin/streamlit run src/ui/app.py
+```
+
+### 2) Headless REST API (FastAPI)
+```bash
+.venv/bin/uvicorn src.api.main:app --host 127.0.0.1 --port 8000
+```
+
+### 3) CLI Runner (Foto & Video)
+```bash
+.venv/bin/python -m scripts.cli presets
+.venv/bin/python -m scripts.cli redact \
+  --input data/samples/contoh.jpg \
+  --output data/outputs/contoh_safe.jpg \
+  --preset preset_dokumen
+```
+
+### 4) Menjalankan Test, Linter & Benchmark
+```bash
+.venv/bin/pytest -v
+.venv/bin/ruff check .
+.venv/bin/python -m scripts.benchmark --images 4 --frames 12
+```
+
+---
+
+## Hasil Benchmark Sintetis (`scripts/benchmark.py`)
+
+Diukur langsung pada mesin target (**NVIDIA GeForce RTX 3050 Laptop GPU 4096 MiB**, `RapidOCR ONNX` di CPU):
+
+- **Image Mean Latency (1080p):** `471.27 ms` (4 gambar)
+- **Video Effective Throughput (720p):** `15.3 FPS` (12 frame)
+- **Peak PyTorch CUDA VRAM:** `0.0 MiB` *(mode OCR CPU; bobot `face`/`license_plate` di `models/` bersifat opsional dan memakai CUDA FP16 saat diisi)*
+
+| Kategori (Sintetis) | TP | FP | FN | Recall | Precision |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `email` | 4 | 0 | 0 | 100.0% | 100.0% |
+| `nik` | 4 | 0 | 0 | 100.0% | 100.0% |
+| `phone` | 4 | 0 | 0 | 100.0% | 100.0% |
+
+---
+
+## Bobot Model Opsional & Keterbatasan v1.0
+
+- **Bobot Deteksi Wajah & Plat:** Untuk mengaktifkan deteksi wajah dan plat nomor di foto/video nyata, taruh bobot lokal di folder `models/` (mis. `models/yolov8n-face.pt` atau `models/face_detection_yunet_2023mar.onnx`, serta `models/license_plate_yolo.pt`).
+- **Keterbatasan v1.0:** Belum mendukung sensor suara pada audio video, pengenalan identitas untuk *auto-whitelist*, maupun pembacaan tulisan tangan tipis yang sangat miring.
