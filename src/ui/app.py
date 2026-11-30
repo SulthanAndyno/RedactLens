@@ -1,20 +1,25 @@
 """Streamlit interactive web UI for privacy-first local photo/video PII redaction."""
 
 import shutil
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from uuid import uuid4
 
-import streamlit as st
-import torch
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
-from src.config import BUILTIN_PRESETS, AppSettings, get_settings
-from src.pipeline.orchestrator import (
+import streamlit as st  # noqa: E402
+import torch  # noqa: E402
+
+from src.config import BUILTIN_PRESETS, AppSettings, get_settings  # noqa: E402
+from src.pipeline.orchestrator import (  # noqa: E402
     IMAGE_EXTENSIONS,
     RedactionOrchestrator,
     build_audit_report,
 )
-from src.schemas import (
+from src.schemas import (  # noqa: E402
     BlurType,
     DetectionBox,
     ManualBoxInput,
@@ -23,7 +28,7 @@ from src.schemas import (
     RedactionConfig,
     ToggleOverride,
 )
-from src.storage.repository import RedactionRepository, StoredJob
+from src.storage.repository import RedactionRepository, StoredJob  # noqa: E402
 
 ALL_TARGETS: list[PIITarget] = [
     "face",

@@ -1,6 +1,11 @@
 """Unit tests for pure UI helper functions in src.ui.app."""
 
 import json
+import subprocess
+import sys
+from pathlib import Path
+
+from streamlit.testing.v1 import AppTest
 
 from src.schemas import DetectionBox, RedactionConfig
 from src.storage.repository import StoredJob
@@ -90,3 +95,23 @@ def test_build_audit_json_from_stored_produces_valid_zero_pii_json() -> None:
     payload = json.loads(build_audit_json_from_stored(stored))
     assert payload["job_id"] == "job_ui_1"
     assert payload["media"]["resolution"] == "640x480"
+
+
+def test_streamlit_app_imports_without_pythonpath_and_renders() -> None:
+    app_path = Path("src/ui/app.py").resolve()
+    # Simulate `streamlit run src/ui/app.py` where cwd may not be on sys.path.
+    proc = subprocess.run(
+        [sys.executable, str(app_path)],
+        cwd="/tmp",
+        env={"PATH": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "ModuleNotFoundError" not in proc.stderr
+
+    at = AppTest.from_file(str(app_path))
+    at.run(timeout=15)
+    assert not at.exception
+    assert len(at.title) == 1
+    assert "RedactLens" in at.title[0].value
