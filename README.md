@@ -63,6 +63,11 @@ cp .env.example .env
 # 3. Verifikasi GPU & FFmpeg
 nvidia-smi
 ffmpeg -version
+
+# 4. (Opsional) Download bobot wajah ringan YuNet (~227 KB) ke models/
+mkdir -p models
+curl -fL -o models/face_detection_yunet_2023mar.onnx \
+  https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx
 ```
 
 ### 1) Interactive Web UI (Streamlit)
@@ -79,15 +84,20 @@ ffmpeg -version
 ```bash
 .venv/bin/python -m scripts.cli presets
 .venv/bin/python -m scripts.cli redact \
-  --input data/samples/contoh.jpg \
-  --output data/outputs/contoh_safe.jpg \
+  --input data/samples/dummy_dokumen.png \
+  --output data/outputs/dummy_safe.png \
   --preset preset_dokumen
 ```
 
-### 4) Menjalankan Test, Linter & Benchmark
+### 4) Sampel Uji Dummy (`data/samples/`)
+Repo ini menyertakan dua sampel dummy non-sensitif yang aman langsung dicoba lewat UI atau CLI:
+- `data/samples/dummy_dokumen.png` — Dokumen uji berisi data fiktif (`NIK`, `No. HP`, `Email`, `No. Rekening BCA`) beserta kontrol negatif (`No. Resi` & `Total Belanja` tetap dibiarkan aman).
+- `data/samples/dummy_video.mp4` — Klip video 3 detik (`1280x720`, 24 fps, dengan track audio) untuk menguji pelacakan temporal & `preserve_audio`.
+
+### 5) Menjalankan Test, Linter & Benchmark
 ```bash
-.venv/bin/pytest -v
-.venv/bin/ruff check .
+.venv/bin/pytest -v        # 79 tests passing
+.venv/bin/ruff check .     # All checks passed
 .venv/bin/python -m scripts.benchmark --images 4 --frames 12
 ```
 
