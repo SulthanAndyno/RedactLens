@@ -234,3 +234,61 @@ def test_orchestrator_persists_to_sqlite_and_applies_overrides(tmp_path) -> None
     assert audit_path.exists()
     assert updated_job.summary_by_category["face"].total_overridden == 1
     assert updated_audit.summary_by_category["custom"].total_redacted == 1
+
+
+def test_orchestrator_video_keeps_ocr_tracks_across_keyframes_and_reports_progress(
+    tmp_path,
+) -> None:
+    src_video = tmp_path / "ocr_clip.mp4"
+    out_video = tmp_path / "ocr_clip_safe.mp4"
+
+    writer = cv2.VideoWriter(
+        str(src_video),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        10.0,
+        (640, 360),
+    )
+    for _ in range(6):
+        frame = np.full((360, 640, 3), 255, dtype=np.uint8)
+        cv2.rectangle(frame, (520, 20), (600, 100), (40, 80, 160), -1)
+        cv2.putText(
+            frame,
+            "HP: 081234567890",
+            (20, 180),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            (0, 0, 0),
+            2,
+        )
+        writer.write(frame)
+    writer.release()
+
+    orchestrator = RedactionOrchestrator(
+        face_detector=FaceDetector(backend="yunet", yunet_model=_StubYuNetOneFace()),
+        plate_detector=PlateDetector(device="cpu", allow_missing=True),
+    )
+    # Previously, tracker_max_age=1 with video_detect_interval=1 and ocr_keyframe_interval=5
+    # expired OCR tracks on frame 2 before frame 5 even ran OCR again.
+    cfg = RedactionConfig(
+        blur_type="solid_box",
+        video_detect_interval=1,
+        ocr_keyframe_interval=5,
+        tracker_max_age=1,
+        targets=["face", "phone"],
+    )
+    progress_calls: list[tuple[int, int]] = []
+    job, _ = orchestrator.redact_media(
+        src_video,
+        out_video,
+        cfg,
+        progress_callback=lambda cur, tot: progress_calls.append((cur, tot)),
+    )
+
+    assert len(progress_calls) == 6
+    assert progress_calls[-1][0] == 6
+    assert job.summary_by_category["face"].total_detected == 6
+    assert job.summary_by_category["phone"].total_detected == 6
+    # Ensure distinct track IDs between face and phone tracks.
+    face_tids = {d.track_id for d in job.detections if d.category == "face"}
+    phone_tids = {d.track_id for d in job.detections if d.category == "phone"}
+    assert face_tids.isdisjoint(phone_tids)

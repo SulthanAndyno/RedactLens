@@ -1,6 +1,6 @@
 """Temporal bounding-box tracker for anti-flicker video redaction."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from src.detectors.base import make_detection_box
@@ -38,6 +38,7 @@ class TemporalTracker:
         iou_threshold: float = 0.30,
         max_age: int = 5,
         ema_alpha: float = 0.65,
+        next_id_fn: Callable[[], int] | None = None,
     ) -> None:
         if not (0.0 <= iou_threshold <= 1.0):
             raise ValueError("iou_threshold must be between 0.0 and 1.0")
@@ -50,6 +51,7 @@ class TemporalTracker:
         self.max_age = max_age
         self.ema_alpha = ema_alpha
         self._next_track_id = 1
+        self._next_id_fn = next_id_fn
         self._tracks: dict[int, _TrackState] = {}
 
     def reset(self) -> None:
@@ -124,8 +126,11 @@ class TemporalTracker:
         for det_idx, det in enumerate(detections):
             if det_idx in matched_dets:
                 continue
-            tid = self._next_track_id
-            self._next_track_id += 1
+            if self._next_id_fn is not None:
+                tid = self._next_id_fn()
+            else:
+                tid = self._next_track_id
+                self._next_track_id += 1
             self._tracks[tid] = _TrackState(
                 track_id=tid,
                 category=det.category,

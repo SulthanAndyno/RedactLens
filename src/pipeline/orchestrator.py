@@ -3,8 +3,9 @@
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
+from itertools import count
 from pathlib import Path
 from uuid import uuid4
 
@@ -173,14 +174,15 @@ class RedactionOrchestrator:
         config: RedactionConfig,
         *,
         frame_idx: int = 0,
+        include_vision: bool = True,
         include_ocr: bool = True,
     ) -> list[DetectionBox]:
-        """Run all enabled detectors for a single frame and apply NMS + safe padding."""
+        """Run enabled detectors for a single frame and apply NMS + safe padding."""
         height, width = frame.shape[:2]
         raw_detections: list[DetectionBox] = []
         active_targets = set(config.targets)
 
-        if "face" in active_targets:
+        if include_vision and "face" in active_targets:
             raw_detections.extend(
                 self.face_detector.detect(
                     frame,
@@ -189,7 +191,7 @@ class RedactionOrchestrator:
                 )
             )
 
-        if "license_plate" in active_targets:
+        if include_vision and "license_plate" in active_targets:
             raw_detections.extend(
                 self.plate_detector.detect(
                     frame,
@@ -278,6 +280,7 @@ class RedactionOrchestrator:
         *,
         audit_output_path: str | Path | None = None,
         job_id: str | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> tuple[JobResponse, AuditLogReport]:
         """Stream-process a video frame-by-frame with tracking, FFmpeg muxing, and audit log."""
         src_path = Path(input_path)
@@ -315,7 +318,15 @@ class RedactionOrchestrator:
             cap.release()
             raise RuntimeError(f"Failed to initialize VideoWriter at '{temp_raw_path}'")
 
-        tracker = TemporalTracker(max_age=cfg.tracker_max_age)
+        track_id_seq = count(1)
+        vision_tracker = TemporalTracker(
+            max_age=cfg.tracker_max_age,
+            next_id_fn=track_id_seq.__next__,
+        )
+        ocr_tracker = TemporalTracker(
+            max_age=cfg.tracker_max_age,
+            next_id_fn=track_id_seq.__next__,
+        )
         all_detections: list[DetectionBox] = []
         frame_idx = 0
         start_time = time.perf_counter()
@@ -327,21 +338,36 @@ class RedactionOrchestrator:
                     break
 
                 if frame_idx % cfg.video_detect_interval == 0:
-                    include_ocr = frame_idx % cfg.ocr_keyframe_interval == 0
-                    raw_dets = self.detect_frame(
+                    vision_dets = self.detect_frame(
                         frame,
                         cfg,
                         frame_idx=frame_idx,
-                        include_ocr=include_ocr,
+                        include_vision=True,
+                        include_ocr=False,
                     )
-                    frame_boxes = tracker.update(raw_dets, frame_idx=frame_idx)
+                    vision_boxes = vision_tracker.update(vision_dets, frame_idx=frame_idx)
                 else:
-                    frame_boxes = tracker.predict(frame_idx=frame_idx)
+                    vision_boxes = vision_tracker.predict(frame_idx=frame_idx)
 
+                if frame_idx % cfg.ocr_keyframe_interval == 0:
+                    ocr_dets = self.detect_frame(
+                        frame,
+                        cfg,
+                        frame_idx=frame_idx,
+                        include_vision=False,
+                        include_ocr=True,
+                    )
+                    ocr_boxes = ocr_tracker.update(ocr_dets, frame_idx=frame_idx)
+                else:
+                    ocr_boxes = ocr_tracker.predict(frame_idx=frame_idx)
+
+                frame_boxes = [*vision_boxes, *ocr_boxes]
                 all_detections.extend(frame_boxes)
                 redacted_frame = render_redactions(frame, frame_boxes, cfg, in_place=True)
                 writer.write(redacted_frame)
                 frame_idx += 1
+                if progress_callback is not None:
+                    progress_callback(frame_idx, max(est_frames, frame_idx))
         finally:
             cap.release()
             writer.release()
@@ -397,6 +423,7 @@ class RedactionOrchestrator:
         *,
         audit_output_path: str | Path | None = None,
         job_id: str | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> tuple[JobResponse, AuditLogReport]:
         """Auto-dispatch image or video redaction based on file extension."""
         src_path = Path(input_path)
@@ -416,6 +443,7 @@ class RedactionOrchestrator:
                 config,
                 audit_output_path=audit_output_path,
                 job_id=job_id,
+                progress_callback=progress_callback,
             )
         supported = ", ".join(sorted(IMAGE_EXTENSIONS | VIDEO_EXTENSIONS))
         raise ValueError(f"Unsupported media extension '{suffix}'. Supported: {supported}")
