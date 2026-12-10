@@ -109,6 +109,78 @@ def _has_nearby_keyword(
     return False
 
 
+def _vertical_overlap_ratio(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    inter_y = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    min_h = max(1.0, min(a[3] - a[1], b[3] - b[1]))
+    return inter_y / min_h
+
+
+def _is_mergeable_fragment(text: str) -> bool:
+    """Return True if a token looks like a split numeric/phone PII fragment."""
+    stripped = text.strip()
+    if not stripped or len(stripped) > 20:
+        return False
+    digit_count = sum(ch.isdigit() for ch in stripped)
+    if digit_count == 0:
+        return False
+    # Allow digits with common separators/plus prefix, avoiding full prose words.
+    allowed_chars = set("0123456789+-. ()")
+    return all(ch in allowed_chars for ch in stripped)
+
+
+def merge_horizontal_fragments(tokens: Sequence[OCRToken]) -> list[OCRToken]:
+    """Merge horizontally adjacent numeric/phone fragments on the same text line."""
+    candidates = [t for t in tokens if _is_mergeable_fragment(t.text)]
+    if len(candidates) < 2:
+        return []
+
+    # Group into horizontal text lines by vertical overlap first (handles +/- few px jitter),
+    # then sort left-to-right within each line before splitting on large horizontal gaps.
+    lines: list[list[OCRToken]] = []
+    for token in sorted(candidates, key=lambda t: (t.bbox[1], t.bbox[0])):
+        placed = False
+        for line in lines:
+            if _vertical_overlap_ratio(line[0].bbox, token.bbox) >= 0.45:
+                line.append(token)
+                placed = True
+                break
+        if not placed:
+            lines.append([token])
+
+    merged_groups: list[list[OCRToken]] = []
+    for line in lines:
+        line.sort(key=lambda t: t.bbox[0])
+        current_group: list[OCRToken] = [line[0]]
+        for token in line[1:]:
+            prev = current_group[-1]
+            max_h = max(12.0, prev.bbox[3] - prev.bbox[1], token.bbox[3] - token.bbox[1])
+            gap_x = token.bbox[0] - prev.bbox[2]
+            if -0.25 * max_h <= gap_x <= 2.2 * max_h:
+                current_group.append(token)
+            else:
+                merged_groups.append(current_group)
+                current_group = [token]
+        merged_groups.append(current_group)
+
+    merged_tokens: list[OCRToken] = []
+    for group in merged_groups:
+        if len(group) < 2:
+            continue
+        merged_text = " ".join(t.text.strip() for t in group)
+        x1 = min(t.bbox[0] for t in group)
+        y1 = min(t.bbox[1] for t in group)
+        x2 = max(t.bbox[2] for t in group)
+        y2 = max(t.bbox[3] for t in group)
+        min_conf = min(t.confidence for t in group)
+        merged_tokens.append(
+            OCRToken(text=merged_text, bbox=(x1, y1, x2, y2), confidence=min_conf)
+        )
+    return merged_tokens
+
+
 class PIIAnalyzer:
     """Classify Indonesian PII tokens into Zero-PII DetectionBox instances."""
 
@@ -120,15 +192,16 @@ class PIIAnalyzer:
         token: OCRToken,
         all_tokens: Sequence[OCRToken],
         active_targets: set[PIITarget],
-    ) -> tuple[PIITarget, float] | None:
+    ) -> list[tuple[PIITarget, float]]:
         text = token.text.strip()
         if not text:
-            return None
+            return []
 
         base_conf = max(0.0, min(1.0, float(token.confidence)))
+        matches: list[tuple[PIITarget, float]] = []
 
         if "email" in active_targets and _EMAIL_RE.search(text):
-            return ("email", min(1.0, max(base_conf, 0.90)))
+            matches.append(("email", min(1.0, max(base_conf, 0.90))))
 
         if "nik" in active_targets:
             for match in _NIK_CANDIDATE_RE.finditer(text):
@@ -139,7 +212,8 @@ class PIIAnalyzer:
                 has_ctx = _has_nearby_keyword(token, all_tokens, _NIK_KEYWORDS)
                 if valid_struct or has_ctx:
                     score = min(1.0, base_conf + (0.10 if has_ctx else 0.0))
-                    return ("nik", score)
+                    matches.append(("nik", score))
+                    break
 
         if "phone" in active_targets:
             for match in _PHONE_RE.finditer(text):
@@ -147,7 +221,8 @@ class PIIAnalyzer:
                 if 9 <= len(digits) <= 14:
                     has_ctx = _has_nearby_keyword(token, all_tokens, _PHONE_KEYWORDS)
                     score = min(1.0, base_conf + (0.08 if has_ctx else 0.0))
-                    return ("phone", score)
+                    matches.append(("phone", score))
+                    break
 
         if "bank_card" in active_targets:
             has_ctx = _has_nearby_keyword(token, all_tokens, _BANK_KEYWORDS)
@@ -157,9 +232,10 @@ class PIIAnalyzer:
                     continue
                 if (has_ctx and 10 <= len(digits) <= 19) or passes_luhn(digits):
                     score = min(1.0, base_conf + (0.08 if has_ctx else 0.0))
-                    return ("bank_card", score)
+                    matches.append(("bank_card", score))
+                    break
 
-        return None
+        return matches
 
     def analyze(
         self,
@@ -178,24 +254,43 @@ class PIIAnalyzer:
         )
 
         detections: list[DetectionBox] = []
+        unmatched_tokens: list[OCRToken] = []
+
+        # Pass 1: classify individual tokens first to preserve tightest bboxes.
         for token in tokens:
             if token.confidence < threshold:
                 continue
             classified = self._classify_token(token, tokens, active_targets)
-            if classified is None:
-                continue
-
-            category, score = classified
-            if score < threshold:
-                continue
-
-            detections.append(
-                make_detection_box(
-                    category=category,
-                    source="ocr",
-                    bbox=token.bbox,
-                    confidence=score,
-                    frame_idx=frame_idx,
+            matched_any = False
+            for category, score in classified:
+                if score < threshold:
+                    continue
+                matched_any = True
+                detections.append(
+                    make_detection_box(
+                        category=category,
+                        source="ocr",
+                        bbox=token.bbox,
+                        confidence=score,
+                        frame_idx=frame_idx,
+                    )
                 )
-            )
+            if not matched_any:
+                unmatched_tokens.append(token)
+
+        # Pass 2: merge split horizontal numeric/phone fragments and re-classify.
+        for merged in merge_horizontal_fragments(unmatched_tokens):
+            for category, score in self._classify_token(merged, tokens, active_targets):
+                if score < threshold:
+                    continue
+                detections.append(
+                    make_detection_box(
+                        category=category,
+                        source="ocr",
+                        bbox=merged.bbox,
+                        confidence=score,
+                        frame_idx=frame_idx,
+                    )
+                )
+
         return detections

@@ -71,3 +71,37 @@ def test_pii_analyzer_detects_bank_account_only_with_context_or_luhn() -> None:
     assert len(detections) == 1
     assert detections[0].category == "bank_card"
     assert detections[0].bbox == (190.0, 10.0, 310.0, 35.0)
+
+
+def test_pii_analyzer_merges_horizontally_split_nik_and_phone_tokens() -> None:
+    analyzer = PIIAnalyzer()
+    tokens = [
+        # Split 4-chunk NIK on y=20..44
+        OCRToken(text="3273", bbox=(50.0, 20.0, 100.0, 44.0), confidence=0.92),
+        OCRToken(text="0112", bbox=(110.0, 21.0, 160.0, 44.0), confidence=0.91),
+        OCRToken(text="0599", bbox=(170.0, 20.0, 220.0, 45.0), confidence=0.90),
+        OCRToken(text="0001", bbox=(230.0, 20.0, 280.0, 44.0), confidence=0.93),
+        # Split phone on y=80..104
+        OCRToken(text="+62", bbox=(50.0, 80.0, 90.0, 104.0), confidence=0.90),
+        OCRToken(text="812", bbox=(98.0, 80.0, 138.0, 104.0), confidence=0.89),
+        OCRToken(text="3456", bbox=(146.0, 80.0, 196.0, 104.0), confidence=0.91),
+        OCRToken(text="7890", bbox=(204.0, 80.0, 254.0, 104.0), confidence=0.92),
+    ]
+
+    detections = analyzer.analyze(tokens, targets=["nik", "phone"])
+    assert [d.category for d in detections] == ["nik", "phone"]
+    assert detections[0].bbox == (50.0, 20.0, 280.0, 45.0)
+    assert detections[1].bbox == (50.0, 80.0, 254.0, 104.0)
+
+
+def test_pii_analyzer_detects_multiple_categories_inside_single_token() -> None:
+    analyzer = PIIAnalyzer()
+    tokens = [
+        OCRToken(
+            text="WA 081234567890 | mail@example.com",
+            bbox=(10.0, 10.0, 420.0, 40.0),
+            confidence=0.91,
+        )
+    ]
+    detections = analyzer.analyze(tokens, targets=["phone", "email"])
+    assert {d.category for d in detections} == {"phone", "email"}
