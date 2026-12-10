@@ -75,6 +75,74 @@ def filter_detections_by_category(
     return [det for det in detections if det.category == category]
 
 
+def group_detections_by_track(detections: Sequence[DetectionBox]) -> list[dict[str, object]]:
+    """Aggregate video detections by track_id for single-click multi-frame overrides."""
+    grouped: dict[int, list[DetectionBox]] = {}
+    for det in detections:
+        if det.track_id is None:
+            continue
+        grouped.setdefault(det.track_id, []).append(det)
+
+    summaries: list[dict[str, object]] = []
+    for track_id in sorted(grouped):
+        items = grouped[track_id]
+        avg_conf = sum(d.confidence for d in items) / float(len(items))
+        summaries.append(
+            {
+                "track_id": track_id,
+                "category": items[0].category,
+                "count": len(items),
+                "avg_confidence": avg_conf,
+                "all_redacted": all(d.is_redacted for d in items),
+                "items": items,
+            }
+        )
+    return summaries
+
+
+def build_track_override_request(
+    detections: Sequence[DetectionBox],
+    track_flags: dict[int, bool],
+    *,
+    manual_bbox: tuple[float, float, float, float] | None = None,
+    manual_frame_idx: int = 0,
+) -> ManualOverrideRequest:
+    """Expand per-track UI toggles into per-detection ToggleOverride entries."""
+    toggles = [
+        ToggleOverride(detection_id=det.id, is_redacted=track_flags[det.track_id])
+        for det in detections
+        if det.track_id is not None
+        and det.track_id in track_flags
+        and track_flags[det.track_id] != det.is_redacted
+    ]
+    manual_boxes: list[ManualBoxInput] = []
+    if manual_bbox is not None:
+        manual_boxes.append(
+            ManualBoxInput(
+                frame_idx=manual_frame_idx,
+                category="custom",
+                bbox=manual_bbox,
+            )
+        )
+    return ManualOverrideRequest(toggles=toggles, manual_boxes=manual_boxes)
+
+
+def cleanup_job_files(stored: StoredJob, settings: AppSettings) -> None:
+    """Safely remove generated output and temporary upload files for a deleted job."""
+    temp_root = settings.temp_dir.resolve()
+    out_root = settings.output_dir.resolve()
+
+    if stored.output_path:
+        out_path = Path(stored.output_path).resolve()
+        if out_path.is_relative_to(out_root):
+            out_path.unlink(missing_ok=True)
+
+    if stored.input_path:
+        in_path = Path(stored.input_path).resolve()
+        if in_path.is_relative_to(temp_root):
+            in_path.unlink(missing_ok=True)
+
+
 def format_detection_label(det: DetectionBox) -> str:
     """Format a concise human-readable label for a detection toggle checkbox."""
     x1, y1, x2, y2 = (int(round(v)) for v in det.bbox)
@@ -388,11 +456,40 @@ def _render_job_review(
 
         max_items = 60
         visible_dets = filtered_dets[:max_items]
-        if len(filtered_dets) > max_items:
-            st.caption(f"Showing first {max_items} of {len(filtered_dets)} matching items.")
+        has_tracks = job.media_type == "video" and any(
+            det.track_id is not None for det in filtered_dets
+        )
+        override_mode = "Per frame"
+        if has_tracks:
+            override_mode = (
+                st.segmented_control(
+                    "Override granularity",
+                    options=["By track", "Per frame"],
+                    default="By track",
+                    label_visibility="collapsed",
+                )
+                or "By track"
+            )
 
         active_flags: dict[str, bool] = {}
-        if visible_dets:
+        track_flags: dict[int, bool] = {}
+        if override_mode == "By track" and has_tracks:
+            track_groups = group_detections_by_track(filtered_dets)
+            with st.container(height=260, border=True):
+                for grp in track_groups:
+                    tid = int(grp["track_id"])  # type: ignore[arg-type]
+                    label = (
+                        f"Track #{tid} | {grp['category']} "
+                        f"({grp['count']} frames, {grp['avg_confidence']:.0%})"
+                    )
+                    track_flags[tid] = st.checkbox(
+                        label,
+                        value=bool(grp["all_redacted"]),
+                        key=f"trk_{job.job_id}_{tid}",
+                    )
+        elif visible_dets:
+            if len(filtered_dets) > max_items:
+                st.caption(f"Showing first {max_items} of {len(filtered_dets)} matching items.")
             with st.container(height=260, border=True):
                 for det in visible_dets:
                     active_flags[det.id] = st.checkbox(
@@ -412,12 +509,20 @@ def _render_job_review(
 
         if st.button("Apply overrides", width="stretch"):
             manual_bbox = (mx1, my1, mx2, my2) if mx2 > mx1 and my2 > my1 else None
-            override_req = build_override_request(
-                visible_dets,
-                active_flags,
-                manual_bbox=manual_bbox,
-                manual_frame_idx=int(mf),
-            )
+            if override_mode == "By track" and has_tracks:
+                override_req = build_track_override_request(
+                    filtered_dets,
+                    track_flags,
+                    manual_bbox=manual_bbox,
+                    manual_frame_idx=int(mf),
+                )
+            else:
+                override_req = build_override_request(
+                    visible_dets,
+                    active_flags,
+                    manual_bbox=manual_bbox,
+                    manual_frame_idx=int(mf),
+                )
             if override_req.toggles or override_req.manual_boxes:
                 orchestrator.apply_overrides_and_rerender(job.job_id, override_req)
                 st.rerun()
@@ -436,7 +541,23 @@ def _run_redaction_for_path(
     is_image = src_path.suffix.lower() in IMAGE_EXTENSIONS
     out_ext = src_path.suffix if is_image else ".mp4"
     out_path = settings.output_dir / f"{src_path.stem}_safe{out_ext}"
-    job_resp, _audit = orchestrator.redact_media(src_path, out_path, config)
+
+    if is_image:
+        job_resp, _audit = orchestrator.redact_media(src_path, out_path, config)
+    else:
+        progress_bar = st.progress(0.0, text="Processing video frames locally...")
+        try:
+            job_resp, _audit = orchestrator.redact_media(
+                src_path,
+                out_path,
+                config,
+                progress_callback=lambda cur, tot: progress_bar.progress(
+                    min(1.0, cur / max(1, tot)),
+                    text=f"Processing frame {cur}/{tot}...",
+                ),
+            )
+        finally:
+            progress_bar.empty()
     st.session_state["active_job_id"] = job_resp.job_id
 
 
@@ -487,7 +608,7 @@ def _render_workspace_tab(
     _render_empty_state()
 
 
-def _render_history_tab(repo: RedactionRepository) -> None:
+def _render_history_tab(repo: RedactionRepository, settings: AppSettings) -> None:
     jobs = repo.list_jobs()
     if not jobs:
         st.info("No local processing history yet. Run a redaction job in the Workspace tab.")
@@ -501,6 +622,9 @@ def _render_history_tab(repo: RedactionRepository) -> None:
             st.session_state["active_job_id"] = item["id"]
             st.rerun()
         if col_del.button("Delete", key=f"del_{item['id']}", width="stretch"):
+            stored = repo.get_job(item["id"])
+            if stored is not None:
+                cleanup_job_files(stored, settings)
             repo.delete_job(item["id"])
             if st.session_state.get("active_job_id") == item["id"]:
                 st.session_state.pop("active_job_id", None)
@@ -524,7 +648,7 @@ def main() -> None:
     with tab_workspace:
         _render_workspace_tab(settings, repo, orchestrator, preset_id, config)
     with tab_history:
-        _render_history_tab(repo)
+        _render_history_tab(repo, settings)
 
 
 if __name__ == "__main__":
