@@ -1,5 +1,9 @@
 # RedactLens: Privacy-First Visual Auto-Redaction Engine
 
+[![CI](https://github.com/SulthanAndyno/RedactLens/actions/workflows/ci.yml/badge.svg)](https://github.com/SulthanAndyno/RedactLens/actions/workflows/ci.yml)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](LICENSE)
+
 > **100% Local Computer Vision & OCR PII Redaction** untuk foto dan video pendek — mendeteksi serta menyensor wajah, plat nomor, dan teks sensitif (NIK, nomor HP, email) sebelum media dipublikasikan atau disimpan.
 
 *(Catatan: Nama `RedactLens` adalah nama awal repo; dapat dengan mudah diubah ke alternatif lain seperti `VisiShield-PDP` jika ingin dipasangkan dengan proyek privasi data lainnya.)*
@@ -96,7 +100,7 @@ Repo ini menyertakan dua sampel dummy non-sensitif yang aman langsung dicoba lew
 
 ### 5) Menjalankan Test, Linter & Benchmark
 ```bash
-.venv/bin/pytest -v        # 79 tests passing
+.venv/bin/pytest -v        # 86 tests passing
 .venv/bin/ruff check .     # All checks passed
 .venv/bin/python -m scripts.benchmark --images 4 --frames 12
 ```
