@@ -9,7 +9,12 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
 from src.config import AppSettings, default_redaction_config, get_preset, get_settings
-from src.pipeline.orchestrator import IMAGE_EXTENSIONS, RedactionOrchestrator, build_audit_report
+from src.pipeline.orchestrator import (
+    IMAGE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    RedactionOrchestrator,
+    build_audit_report,
+)
 from src.schemas import (
     AuditLogReport,
     JobResponse,
@@ -84,14 +89,42 @@ def create_app(
         else:
             redaction_cfg = default_redaction_config(cfg_settings)
 
-        raw_bytes = await file.read()
         safe_name = Path(file.filename or "upload.bin").name
+        suffix = Path(safe_name).suffix.lower()
+        if suffix not in (IMAGE_EXTENSIONS | VIDEO_EXTENSIONS):
+            supported = ", ".join(sorted(IMAGE_EXTENSIONS | VIDEO_EXTENSIONS))
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported media extension '{suffix}'. Supported: {supported}",
+            )
+
         upload_dir = cfg_settings.temp_dir / "api_uploads"
         upload_dir.mkdir(parents=True, exist_ok=True)
         src_path = upload_dir / f"{uuid4().hex[:8]}_{safe_name}"
-        src_path.write_bytes(raw_bytes)
 
-        is_image = src_path.suffix.lower() in IMAGE_EXTENSIONS
+        max_bytes = cfg_settings.max_upload_mb * 1024 * 1024
+        chunk_size = 1024 * 1024
+        total_bytes = 0
+        try:
+            with src_path.open("wb") as out_fh:
+                while True:
+                    chunk = await file.read(chunk_size)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=(
+                                f"Uploaded file exceeds MAX_UPLOAD_MB={cfg_settings.max_upload_mb}"
+                            ),
+                        )
+                    out_fh.write(chunk)
+        except HTTPException:
+            src_path.unlink(missing_ok=True)
+            raise
+
+        is_image = suffix in IMAGE_EXTENSIONS
         out_ext = src_path.suffix if is_image else ".mp4"
         out_path = cfg_settings.output_dir / f"{src_path.stem}_safe{out_ext}"
 

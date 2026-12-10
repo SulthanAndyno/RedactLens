@@ -95,3 +95,33 @@ def test_api_returns_404_for_missing_job(tmp_path) -> None:
     client = _build_test_client(tmp_path)
     assert client.get("/api/v1/jobs/does_not_exist").status_code == 404
     assert client.get("/api/v1/jobs/does_not_exist/audit").status_code == 404
+
+
+def test_api_rejects_oversized_upload_and_unsupported_extension(tmp_path) -> None:
+    settings = AppSettings(
+        db_path=tmp_path / "api_limit.db",
+        output_dir=tmp_path / "outputs",
+        temp_dir=tmp_path / "temp",
+        max_upload_mb=1,
+    )
+    repo = RedactionRepository(settings.db_path)
+    orchestrator = RedactionOrchestrator(
+        settings=settings,
+        repository=repo,
+        allow_missing_weights=True,
+    )
+    client = TestClient(create_app(settings=settings, repository=repo, orchestrator=orchestrator))
+
+    bad_ext = client.post(
+        "/api/v1/jobs",
+        files={"file": ("notes.txt", b"hello", "text/plain")},
+    )
+    assert bad_ext.status_code == 400
+
+    oversized = client.post(
+        "/api/v1/jobs",
+        files={"file": ("big.png", b"x" * (1024 * 1024 + 512), "image/png")},
+    )
+    assert oversized.status_code == 413
+    upload_dir = tmp_path / "temp" / "api_uploads"
+    assert not any(upload_dir.iterdir())
