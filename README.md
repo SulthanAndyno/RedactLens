@@ -39,20 +39,6 @@ Blueprint ini dioptimalkan khusus untuk mesin pengembangan berikut:
 
 ---
 
-## Indeks Dokumentasi
-
-Seluruh dokumen perencanaan dan arsitektur berada di direktori [`docs/`](docs/):
-
-1. **[01_PRD.md](docs/01_PRD.md)** — Product Requirements Document (Problem, Goals, User Stories, FR/NFR, Edge Cases).
-2. **[02_ARCHITECTURE_AND_FLOWCHARTS.md](docs/02_ARCHITECTURE_AND_FLOWCHARTS.md)** — User Flow, Layered Architecture, Image/Video Pipeline, OCR PII Decision Flow, Sequence Diagram, dan Strategi Budget VRAM 4 GB.
-3. **[03_ERD_AND_SCHEMAS.md](docs/03_ERD_AND_SCHEMAS.md)** — Entity Relationship Diagram (ERD), DDL SQLite, serta kontrak skema JSON/Pydantic.
-4. **[04_COMPONENTS_AND_TECH_STACK.md](docs/04_COMPONENTS_AND_TECH_STACK.md)** — Struktur folder target, spesifikasi tiap modul inti, rekomendasi tech stack, dan kontrak CLI/REST API.
-5. **[05_TESTING_AND_BENCHMARK.md](docs/05_TESTING_AND_BENCHMARK.md)** — Rencana unit test, integration test, serta protokol benchmark Recall, FPS, dan VRAM.
-6. **[06_ROADMAP_3_WEEKS.md](docs/06_ROADMAP_3_WEEKS.md)** — Checklist pengerjaan manual 21 hari (Minggu 1–3) + Definition of Done.
-7. **[schema.sql](docs/schema.sql)** — File SQLite DDL siap pakai.
-
----
-
 ## Quickstart & Menjalankan Aplikasi
 
 ```bash

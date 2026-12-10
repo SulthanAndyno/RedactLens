@@ -18,6 +18,9 @@ dist/
 .env
 .env.local
 
+# Private Planning Docs (kept local only)
+docs/
+
 # Model Weights & Cache (download locally, do not commit large binaries)
 models/*.pt
 models/*.onnx

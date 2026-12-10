@@ -6,7 +6,7 @@ from pathlib import Path
 
 from src.config import BUILTIN_PRESETS
 
-DEFAULT_SCHEMA_PATH = Path(__file__).resolve().parents[2] / "docs" / "schema.sql"
+DEFAULT_SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 
 
 def get_connection(db_path: str | Path) -> sqlite3.Connection:
@@ -25,7 +25,7 @@ def init_db(
     schema_path: str | Path | None = None,
     seed_presets: bool = True,
 ) -> None:
-    """Initialize SQLite tables from ``docs/schema.sql`` and seed built-in presets."""
+    """Initialize SQLite tables from ``src/storage/schema.sql`` and seed built-in presets."""
     ddl_path = Path(schema_path) if schema_path is not None else DEFAULT_SCHEMA_PATH
     if not ddl_path.exists():
         raise FileNotFoundError(f"SQL schema file not found: '{ddl_path}'")

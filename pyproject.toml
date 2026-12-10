@@ -24,6 +24,9 @@ dependencies = [
 [tool.setuptools.packages.find]
 include = ["src*", "scripts*"]
 
+[tool.setuptools.package-data]
+"src.storage" = ["schema.sql"]
+
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",
