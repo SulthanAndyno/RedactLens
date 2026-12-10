@@ -1,8 +1,13 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "redactlens"
 version = "0.1.0"
 description = "Privacy-first local Computer Vision and OCR PII auto-redaction engine"
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115.0",
@@ -15,6 +20,9 @@ dependencies = [
     "streamlit>=1.40.0",
     "ultralytics>=8.3.0",
 ]
+
+[tool.setuptools.packages.find]
+include = ["src*", "scripts*"]
 
 [dependency-groups]
 dev = [
